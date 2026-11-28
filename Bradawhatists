@@ -1,0 +1,435 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__M1_ASSIST_UNLOAD) == "function" then pcall(env.__M1_ASSIST_UNLOAD) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local CONFIG = {
+	Enabled = true,
+	Mode = "Character", -- "Character" | "Camera"
+	Prediction = true,
+	PredictionStrength = 1.0,
+	PingCompensation = true,
+	Smoothness = 0.35, -- 0 = instant, 1 = very smooth
+	MaxRange = 22,
+	ActiveDuration = 0.55,
+	AimHeightOffset = 0,
+	UseFOV = false,
+	FOVRadius = 260,
+	WallCheck = true,
+	AllowPCClick = true,
+}
+
+local SmoothShiftLock
+pcall(function()
+	SmoothShiftLock = require(
+		ReplicatedStorage:WaitForChild("Systems", 10)
+			:WaitForChild("Player", 10)
+			:WaitForChild("Game", 10)
+			:WaitForChild("SmoothShiftLock", 10)
+	)
+end)
+
+local STEP_NAME = "__KILLER_M1_ASSIST"
+local M1_NAMES = {
+	slash = true, punch = true, stab = true, ["carving slash"] = true,
+	swing = true, attack = true, claw = true, bite = true,
+	swipe = true, cleave = true, strike = true, m1 = true,
+}
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+local motion = setmetatable({}, { __mode = "k" })
+local hookedButtons = setmetatable({}, { __mode = "k" })
+local connections = {}
+
+local cachedPing, lastPingAt = 0.05, 0
+local assistActive, assistStartedAt, assistUntil = false, 0, 0
+local lockedTarget, savedAutoRotate, activeTrackConn, animConn = nil, nil, nil, nil
+local shiftLockSuppressed = false
+local unloaded = false
+
+local function isShiftLockOn()
+	if not SmoothShiftLock then return false end
+	if type(SmoothShiftLock.IsEnabled) == "function" then
+		local ok, state = pcall(function() return SmoothShiftLock:IsEnabled() end)
+		if ok then return state == true end
+	end
+	return SmoothShiftLock.Enabled == true
+end
+
+local function toggleShiftLock()
+	if not SmoothShiftLock or type(SmoothShiftLock.ToggleShiftLock) ~= "function" then return end
+	local setId = typeof(setthreadidentity) == "function" and setthreadidentity
+	local getId = typeof(getthreadidentity) == "function" and getthreadidentity
+	local prevId = getId and select(2, pcall(getId)) or 8
+	if setId then pcall(setId, 2) end
+	pcall(function() SmoothShiftLock:ToggleShiftLock() end)
+	if setId then pcall(setId, prevId) end
+end
+
+local function applyShiftLockForM1()
+	if CONFIG.Mode == "Camera" then
+		if not isShiftLockOn() then toggleShiftLock() end
+	elseif CONFIG.Mode == "Character" then
+		if isShiftLockOn() then
+			shiftLockSuppressed = true
+			toggleShiftLock()
+		end
+	end
+end
+
+local function restoreShiftLock()
+	if not shiftLockSuppressed then return end
+	shiftLockSuppressed = false
+	if not isShiftLockOn() then toggleShiftLock() end
+end
+
+local function shortestAngle(from, to)
+	local d = (to - from) % (math.pi * 2)
+	if d > math.pi then d -= math.pi * 2 end
+	return d
+end
+
+local function getPing()
+	if not CONFIG.PingCompensation then return 0 end
+	local now = os.clock()
+	if now - lastPingAt >= 0.25 then
+		lastPingAt = now
+		local ok, ms = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+		if ok and type(ms) == "number" and ms == ms then
+			cachedPing = math.clamp((ms / 1000) * 0.5, 0, 0.3)
+		end
+	end
+	return cachedPing
+end
+
+local function getKillerContext()
+	local char = LocalPlayer.Character
+	local pf = char and Workspace:FindFirstChild("Players")
+	local kf = pf and pf:FindFirstChild("Killers")
+	local sf = pf and pf:FindFirstChild("Survivors")
+	if not (kf and sf) or char.Parent ~= kf then return nil end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not (hum and hum.Health > 0 and root) then return nil end
+	return char, root, hum, sf
+end
+
+local function eachSurvivor(sf, visit)
+	for _, model in ipairs(sf:GetChildren()) do
+		if model:IsA("Model") then
+			local root = model:FindFirstChild("HumanoidRootPart")
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			if root and hum and hum.Health > 0 then visit(root, model) end
+		end
+	end
+end
+
+local function sampleTarget(root)
+	local pos, now, asmVel = root.Position, os.clock(), root.AssemblyLinearVelocity
+	local d = motion[root]
+	if not d then
+		motion[root] = { pos = pos, time = now, vel = asmVel, lastVel = asmVel, accel = Vector3.zero }
+		return
+	end
+	local dt = now - d.time
+	if dt < 0.016 then return end
+	d.vel = d.vel:Lerp(((pos - d.pos) / dt):Lerp(asmVel, 0.4), 0.45)
+	local rawAccel = (d.vel - d.lastVel) / dt
+	if rawAccel.Magnitude > 80 then rawAccel = rawAccel.Unit * 80 end
+	d.accel = d.accel:Lerp(Vector3.new(rawAccel.X * 0.15, 0, rawAccel.Z * 0.15), 0.25)
+	d.lastVel, d.pos, d.time = d.vel, pos, now
+end
+
+local function getPredictedPosition(targetRoot, myPos)
+	local base = targetRoot.Position
+	if not CONFIG.Prediction then return base end
+	local d = motion[targetRoot]
+	local vel = d and d.vel or targetRoot.AssemblyLinearVelocity
+	local accel = d and d.accel or Vector3.zero
+	local t = math.clamp(((base - myPos).Magnitude / 55 + getPing()) * CONFIG.PredictionStrength, 0, 0.45)
+	local pred = base + Vector3.new(
+		vel.X * t + 0.5 * accel.X * t * t,
+		vel.Y * t * 0.35,
+		vel.Z * t + 0.5 * accel.Z * t * t
+	)
+	local moveVec = pred - base
+	if moveVec.Magnitude > 0.75 then
+		rayParams.FilterDescendantsInstances = { LocalPlayer.Character, targetRoot.Parent }
+		local hit = Workspace:Raycast(base, moveVec, rayParams)
+		if hit then pred = hit.Position - moveVec.Unit * 1.1 end
+	end
+	return pred
+end
+
+local function pickBestTarget(char, myRoot, sf)
+	local cam = Workspace.CurrentCamera
+	local center = cam and (cam.ViewportSize * 0.5) or Vector2.zero
+	local bestRoot, bestScore
+	eachSurvivor(sf, function(root, model)
+		local dist = (root.Position - myRoot.Position).Magnitude
+		if dist > CONFIG.MaxRange then return end
+		local score = dist * 12
+		if cam then
+			local scr, onScreen = cam:WorldToViewportPoint(root.Position)
+			local scrDist = onScreen and (Vector2.new(scr.X, scr.Y) - center).Magnitude or 350
+			if CONFIG.UseFOV and (not onScreen or scrDist > CONFIG.FOVRadius) then return end
+			score += scrDist * 0.15
+		end
+		if CONFIG.WallCheck then
+			rayParams.FilterDescendantsInstances = { char }
+			local origin = myRoot.Position + Vector3.new(0, 1.2, 0)
+			local hit = Workspace:Raycast(origin, root.Position - origin, rayParams)
+			if hit and not hit.Instance:IsDescendantOf(model) then score += 500 end
+		end
+		if not bestScore or score < bestScore then bestRoot, bestScore = root, score end
+	end)
+	return bestRoot
+end
+
+local function restoreAutoRotate()
+	if savedAutoRotate == nil then return end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then hum.AutoRotate = savedAutoRotate end
+	savedAutoRotate = nil
+end
+
+local function stopAssist()
+	assistActive, assistUntil, lockedTarget = false, 0, nil
+	if activeTrackConn then
+		pcall(function() activeTrackConn:Disconnect() end)
+		activeTrackConn = nil
+	end
+	pcall(function() RunService:UnbindFromRenderStep(STEP_NAME) end)
+	restoreAutoRotate()
+	restoreShiftLock()
+end
+
+local function stepAssist(dt)
+	if unloaded or not CONFIG.Enabled or not assistActive or os.clock() > assistUntil then
+		stopAssist()
+		return
+	end
+	local char, myRoot, hum, sf = getKillerContext()
+	if not char then stopAssist() return end
+
+	local targetRoot = lockedTarget
+	local tHum = targetRoot and targetRoot.Parent and targetRoot.Parent:FindFirstChildOfClass("Humanoid")
+	if not (targetRoot and tHum and tHum.Health > 0 and (targetRoot.Position - myRoot.Position).Magnitude <= CONFIG.MaxRange * 1.25) then
+		targetRoot = pickBestTarget(char, myRoot, sf)
+		lockedTarget = targetRoot
+	end
+	if not targetRoot then restoreAutoRotate() return end
+
+	local aimPos = getPredictedPosition(targetRoot, myRoot.Position)
+	local s = math.clamp(CONFIG.Smoothness, 0, 1)
+	local stepDt = math.min(dt or (1 / 60), 0.1)
+
+	if CONFIG.Mode == "Camera" then
+		restoreAutoRotate()
+		local cam = Workspace.CurrentCamera
+		if not cam then return end
+
+		local origin = myRoot.Position + Vector3.new(0, 1.5, 0)
+		local delta = (aimPos + Vector3.new(0, CONFIG.AimHeightOffset, 0)) - origin
+		if delta.Magnitude < 0.05 then return end
+
+		local dir = delta.Unit
+		local targetYaw = math.atan2(-dir.X, -dir.Z)
+		local targetPitch = math.clamp(math.asin(math.clamp(dir.Y, -1, 1)), -1.1, 1.1)
+
+		local curCF = cam.CFrame
+		local curPitch, curYaw = curCF:ToOrientation()
+		local curRot = CFrame.fromOrientation(curPitch, curYaw, 0)
+
+		local camAlpha = s <= 0 and 1 or math.clamp(1 - math.exp(-(30 - 22 * s) * stepDt), 0, 1)
+		local newYaw = curYaw + shortestAngle(curYaw, targetYaw) * camAlpha
+		local newPitch = curPitch + (targetPitch - curPitch) * (camAlpha * 0.75)
+		local newRot = CFrame.fromOrientation(newPitch, newYaw, 0)
+
+		local focusPos = cam.Focus.Position
+		local localCamOffset = curRot:VectorToObjectSpace(curCF.Position - focusPos)
+		cam.CFrame = CFrame.new(focusPos + newRot:VectorToWorldSpace(localCamOffset)) * newRot
+	elseif CONFIG.Mode == "Character" then
+		applyShiftLockForM1()
+		local flatPos = Vector3.new(aimPos.X, myRoot.Position.Y, aimPos.Z)
+		if (flatPos - myRoot.Position).Magnitude > 0.05 then
+			if savedAutoRotate == nil then
+				savedAutoRotate = hum.AutoRotate
+				hum.AutoRotate = false
+			end
+			pcall(function() myRoot.AssemblyAngularVelocity = Vector3.zero end)
+			local alpha = s <= 0 and 1 or math.clamp(1 - math.exp(-(38 - 33 * s) * stepDt), 0, 1)
+			local targetCF = CFrame.lookAt(myRoot.Position, flatPos)
+			myRoot.CFrame = alpha >= 1 and targetCF or myRoot.CFrame:Lerp(targetCF, alpha)
+		end
+	end
+end
+
+local function triggerM1Assist()
+	if unloaded or not CONFIG.Enabled then return end
+	local char, myRoot, _, sf = getKillerContext()
+	if not char then return end
+	local target = pickBestTarget(char, myRoot, sf)
+	if not target then return end
+
+	if activeTrackConn then
+		pcall(function() activeTrackConn:Disconnect() end)
+		activeTrackConn = nil
+	end
+
+	local now = os.clock()
+	assistActive, assistStartedAt, assistUntil, lockedTarget = true, now, now + math.max(CONFIG.ActiveDuration, 0.1), target
+	applyShiftLockForM1()
+	pcall(function() RunService:UnbindFromRenderStep(STEP_NAME) end)
+	RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Last.Value, stepAssist)
+end
+
+local function isAbilityReady(btn)
+	local cd = btn:FindFirstChild("CooldownTime")
+	if cd and cd:IsA("TextLabel") then
+		local num = tonumber(cd.Text:match("[%d%.]+"))
+		if num and num > 0 then return false end
+	end
+	return true
+end
+
+local function isM1Icon(btn, container)
+	if not btn:IsA("GuiObject") then return false end
+	local kb = btn:FindFirstChild("KeybindName")
+	if kb and kb:IsA("TextLabel") then
+		local t = kb.Text:gsub("%s+", ""):upper()
+		if t == "LMB" or t == "M1" or t == "MOUSE1" or t == "MOUSEBUTTON1" then return true end
+	end
+	if M1_NAMES[btn.Name:lower()] then return true end
+	local abName = btn:FindFirstChild("AbilityName")
+	if abName and abName:IsA("TextLabel") and M1_NAMES[abName.Text:lower()] then return true end
+	if btn:FindFirstChild("CooldownTime") or abName then
+		local lowestOrder, lowestInst = math.huge, nil
+		for _, sibling in ipairs(container:GetChildren()) do
+			if sibling:IsA("GuiObject") and (sibling:FindFirstChild("CooldownTime") or sibling:FindFirstChild("AbilityName")) and sibling.LayoutOrder < lowestOrder then
+				lowestOrder, lowestInst = sibling.LayoutOrder, sibling
+			end
+		end
+		return lowestInst == btn
+	end
+	return false
+end
+
+local function hookAbilityButton(btn, container)
+	if hookedButtons[btn] or not btn:IsA("GuiObject") then return end
+	hookedButtons[btn] = true
+	table.insert(connections, btn.InputBegan:Connect(function(input)
+		if unloaded or not CONFIG.Enabled then return end
+		if (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) and isM1Icon(btn, container) and isAbilityReady(btn) then
+			triggerM1Assist()
+		end
+	end))
+end
+
+local function bindAbilityContainer(container)
+	if not container then return end
+	for _, child in ipairs(container:GetChildren()) do hookAbilityButton(child, container) end
+	table.insert(connections, container.ChildAdded:Connect(function(child)
+		task.defer(hookAbilityButton, child, container)
+	end))
+end
+
+local function bindMainUI(mainUI)
+	if not mainUI then return end
+	bindAbilityContainer(mainUI:FindFirstChild("AbilityContainer"))
+	table.insert(connections, mainUI.ChildAdded:Connect(function(child)
+		if child.Name == "AbilityContainer" then bindAbilityContainer(child) end
+	end))
+end
+
+local function bindAnimator(char)
+	if animConn then
+		pcall(function() animConn:Disconnect() end)
+		animConn = nil
+	end
+	local hum = char and char:WaitForChild("Humanoid", 5)
+	local anim = hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 5))
+	if not anim then return end
+	animConn = anim.AnimationPlayed:Connect(function(track)
+		if not assistActive or activeTrackConn then return end
+		local p = track.Priority
+		if (os.clock() - assistStartedAt) <= 0.22 and p ~= Enum.AnimationPriority.Core and p ~= Enum.AnimationPriority.Idle and p ~= Enum.AnimationPriority.Movement then
+			activeTrackConn = track.Stopped:Connect(function()
+				if assistActive then stopAssist() end
+			end)
+		end
+	end)
+end
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if unloaded or not CONFIG.Enabled or not CONFIG.AllowPCClick or gameProcessed or input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local ac = pg and pg:FindFirstChild("MainUI") and pg.MainUI:FindFirstChild("AbilityContainer")
+	if ac then
+		for _, child in ipairs(ac:GetChildren()) do
+			if isM1Icon(child, ac) then
+				if not isAbilityReady(child) then return end
+				break
+			end
+		end
+	end
+	triggerM1Assist()
+end))
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+	if not CONFIG.Enabled or not CONFIG.Prediction then return end
+	local char, _, _, sf = getKillerContext()
+	if char then eachSurvivor(sf, sampleTarget) end
+end))
+
+local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
+if pg then
+	bindMainUI(pg:FindFirstChild("MainUI"))
+	table.insert(connections, pg.ChildAdded:Connect(function(child)
+		if child.Name == "MainUI" then bindMainUI(child) end
+	end))
+end
+
+table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(char)
+	stopAssist()
+	task.spawn(bindAnimator, char)
+end))
+if LocalPlayer.Character then task.spawn(bindAnimator, LocalPlayer.Character) end
+
+local function unload()
+	if unloaded then return end
+	unloaded = true
+	stopAssist()
+	if animConn then pcall(function() animConn:Disconnect() end) animConn = nil end
+	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+	table.clear(connections)
+	env.__M1_ASSIST_UNLOAD, env.M1Assist = nil, nil
+end
+
+env.__M1_ASSIST_UNLOAD = unload
+env.M1Assist = {
+	Config = CONFIG,
+	SetMode = function(mode)
+		if mode == "Character" or mode == "Camera" then
+			CONFIG.Mode = mode
+			if mode == "Camera" then
+				restoreAutoRotate()
+				restoreShiftLock()
+			end
+			if assistActive then applyShiftLockForM1() end
+		end
+	end,
+	Unload = unload,
+}
